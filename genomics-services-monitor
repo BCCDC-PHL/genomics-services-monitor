@@ -43,20 +43,20 @@ def current_account():
         return getpass.getuser()
 
 
-def write_json_atomic(path, data, indent=2):
+def write_atomic(path, write_contents):
     """
-    Write `data` to `path` as JSON, replacing the file in one step so that
-    a reader (e.g. the web server) never sees it half-written.
+    Write a file by calling `write_contents` with it open for writing,
+    replacing `path` in one step so that a reader (e.g. the web server)
+    never sees it half-written.
 
-    The data is written to a temporary file in the same directory, then
-    renamed over `path`. The file keeps the permissions of the file it
+    The contents are written to a temporary file in the same directory,
+    then renamed over `path`. The file keeps the permissions of the file it
     replaces (or gets the usual permissions for a new file), since a
     temporary file is otherwise only readable by its owner.
 
     :param path: The file to write
     :type path: str
-    :param data: Anything json.dump can serialize
-    :param indent: As for json.dump; None writes compactly
+    :param write_contents: Called with the open (text) file
     """
     directory = os.path.dirname(os.path.abspath(path))
     try:
@@ -69,10 +69,7 @@ def write_json_atomic(path, data, indent=2):
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix='.' + os.path.basename(path) + '.', suffix='.tmp')
     try:
         with os.fdopen(fd, 'w') as f:
-            if indent is None:
-                json.dump(data, f, separators=(',', ':'))
-            else:
-                json.dump(data, f, indent=indent)
+            write_contents(f)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp_path, mode)
@@ -83,6 +80,17 @@ def write_json_atomic(path, data, indent=2):
         except FileNotFoundError:
             pass
         raise
+
+
+def write_json_atomic(path, data, indent=2):
+    """
+    Write `data` to `path` as JSON, replacing the file in one step (see
+    write_atomic).
+
+    :param data: Anything json.dump can serialize
+    :param indent: As for json.dump
+    """
+    write_atomic(path, lambda f: json.dump(data, f, indent=indent))
 
 
 def parse_services_list(services_list_path):
@@ -321,28 +329,78 @@ def cpu_percent(previous_service_status, current_service_status):
 # Resource usage history
 #
 # Each scan adds a sample to a rolling history per service, and optionally
-# one for the host as a whole, in <outdir>/metrics/<prefix>/. Samples
-# older than --metrics-history-hours are dropped. A service that isn't
-# running, or couldn't be checked, gets no sample, so gaps in the history
-# show when there was nothing to measure.
+# one for the host as a whole, in <outdir>/metrics/<prefix>/, as JSON Lines:
+# one sample per line, appended to the end of the file. Samples older than
+# --metrics-history-hours are dropped about once an hour, by rewriting the
+# file without them. A service that isn't running, or couldn't be checked,
+# gets no sample, so gaps in the history show when there was nothing to
+# measure.
 
 TIMESTAMP_FORMAT = '%Y-%m-%d %H:%M:%S'
+
+COMPACT_AFTER_SECONDS = 3600
+"""How long past the history window the oldest sample can be before the
+file is rewritten without the old samples."""
+
+
+def parse_jsonl(text):
+    """
+    The objects in JSON Lines `text`. Lines that aren't JSON objects are
+    skipped, such as a line cut short if the collector stopped mid-write.
+    """
+    samples = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            sample = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(sample, dict):
+            samples.append(sample)
+    return samples
+
+
+def jsonl_line(sample):
+    return json.dumps(sample, separators=(',', ':')) + '\n'
 
 
 def read_history(path):
     """
-    The samples in a history file, or [] if there's no file yet. A file
-    that can't be read or parsed is logged and started afresh.
+    The samples in a history file, or [] if there's no file yet.
     """
     try:
         with open(path) as f:
-            history = json.load(f)
+            return parse_jsonl(f.read())
     except FileNotFoundError:
         return []
-    except (OSError, ValueError) as e:
+    except OSError as e:
         log_event("metrics_history_unreadable", path=path, error=str(e))
         return []
-    return history if isinstance(history, list) else []
+
+
+def read_last_sample(path, chunk_size=8192):
+    """
+    The last sample in a history file, reading only the end of it, or None
+    if there isn't one.
+    """
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - chunk_size))
+            tail = f.read().decode('utf-8', errors='replace')
+    except FileNotFoundError:
+        return None
+    samples = parse_jsonl(tail)
+    return samples[-1] if samples else None
+
+
+def sample_time(sample):
+    """A sample's timestamp as a datetime, or None if it can't be read."""
+    try:
+        return datetime.datetime.strptime(sample['timestamp'], TIMESTAMP_FORMAT)
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def trim_history(samples, now, max_age_seconds):
@@ -353,28 +411,83 @@ def trim_history(samples, now, max_age_seconds):
     cutoff = now - datetime.timedelta(seconds=max_age_seconds)
     kept = []
     for sample in samples:
-        try:
-            sampled_at = datetime.datetime.strptime(sample['timestamp'], TIMESTAMP_FORMAT)
-        except (KeyError, TypeError, ValueError):
-            continue
-        if sampled_at >= cutoff:
+        sampled_at = sample_time(sample)
+        if sampled_at is not None and sampled_at >= cutoff:
             kept.append(sample)
     return kept
 
 
+def write_history(path, samples):
+    """Replace a history file with `samples`, in one step."""
+    write_atomic(path, lambda f: f.writelines(jsonl_line(s) for s in samples))
+
+
+def needs_compacting(path, now, max_age_seconds):
+    """
+    True if the oldest sample in a history file (its first line) is more
+    than COMPACT_AFTER_SECONDS older than the history window, or can't be
+    read.
+    """
+    try:
+        with open(path) as f:
+            first_line = f.readline()
+    except FileNotFoundError:
+        return False
+    first = parse_jsonl(first_line)
+    if not first:
+        return bool(first_line.strip())
+    sampled_at = sample_time(first[0])
+    if sampled_at is None:
+        return True
+    return (now - sampled_at).total_seconds() > max_age_seconds + COMPACT_AFTER_SECONDS
+
+
 def append_history(path, sample, now, max_age_seconds):
     """
-    Add `sample` to the history in `path`, dropping samples older than
-    `max_age_seconds`. A sample with the same timestamp as the last one
-    replaces it. Returns the samples written.
+    Add `sample` to the end of the history in `path`, unless it has the
+    same timestamp as the last sample (it's already been recorded). About
+    once an hour, the file is then rewritten without samples older than
+    `max_age_seconds`.
     """
-    history = trim_history(read_history(path), now, max_age_seconds)
-    if history and history[-1].get('timestamp') == sample['timestamp']:
-        history[-1] = sample
-    else:
-        history.append(sample)
-    write_json_atomic(path, history, indent=None)
-    return history
+    if (read_last_sample(path) or {}).get('timestamp') == sample['timestamp']:
+        return
+
+    # If the collector stopped mid-write, the last line has no newline;
+    # start a new line so this sample isn't joined onto it.
+    needs_newline = False
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() > 0:
+                f.seek(-1, os.SEEK_END)
+                needs_newline = f.read(1) != b'\n'
+    except FileNotFoundError:
+        pass
+
+    with open(path, 'a') as f:
+        f.write(('\n' if needs_newline else '') + jsonl_line(sample))
+
+    if needs_compacting(path, now, max_age_seconds):
+        write_history(path, trim_history(read_history(path), now, max_age_seconds))
+
+
+def migrate_json_history(json_path, jsonl_path):
+    """
+    Convert a history written as a JSON list by an earlier version of the
+    collector to JSON Lines, then remove it. Does nothing if there's no
+    JSON history, or there's already a JSON Lines one.
+    """
+    if not os.path.exists(json_path) or os.path.exists(jsonl_path):
+        return
+    try:
+        with open(json_path) as f:
+            samples = json.load(f)
+    except (OSError, ValueError) as e:
+        log_event("metrics_history_unreadable", path=json_path, error=str(e))
+        samples = []
+    write_history(jsonl_path, [s for s in samples if isinstance(s, dict)] if isinstance(samples, list) else [])
+    os.remove(json_path)
+    log_event("metrics_history_migrated", path=jsonl_path)
 
 
 def service_history_sample(service_status):
@@ -456,9 +569,8 @@ def record_host_metrics(path, now, max_age_seconds, proc_root='/proc'):
     Add a sample of the host's memory, load and CPU use to its history.
     """
     sample = {'timestamp': now.strftime(TIMESTAMP_FORMAT), **read_host_metrics(proc_root)}
-    history = trim_history(read_history(path), now, max_age_seconds)
-    sample['cpu_percent'] = host_cpu_percent(history[-1] if history else None, sample)
-    return append_history(path, sample, now, max_age_seconds)
+    sample['cpu_percent'] = host_cpu_percent(read_last_sample(path), sample)
+    append_history(path, sample, now, max_age_seconds)
 
 
 def check_service(service_name):
@@ -756,14 +868,18 @@ def record_history(args, service_statuses):
         if sample is None:
             continue
         service_name = service_status['service_name']
+        path = os.path.join(metrics_dir, f"{service_name}_metrics.jsonl")
         try:
-            append_history(os.path.join(metrics_dir, f"{service_name}_metrics.json"), sample, now, max_age_seconds)
+            migrate_json_history(os.path.join(metrics_dir, f"{service_name}_metrics.json"), path)
+            append_history(path, sample, now, max_age_seconds)
         except Exception as e:
             log_event("metrics_history_failed", service_name=service_name, error=f"{type(e).__name__}: {e}")
 
     if args.host_metrics:
+        path = os.path.join(metrics_dir, "host_metrics.jsonl")
         try:
-            record_host_metrics(os.path.join(metrics_dir, "host_metrics.json"), now, max_age_seconds)
+            migrate_json_history(os.path.join(metrics_dir, "host_metrics.json"), path)
+            record_host_metrics(path, now, max_age_seconds)
         except Exception as e:
             log_event("host_metrics_failed", error=f"{type(e).__name__}: {e}")
 
