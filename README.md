@@ -47,9 +47,11 @@ systemd reports CPU and memory itself on hosts with cgroups v2. On cgroups v1 (e
 
 ### History
 
-Each scan also adds a sample to a rolling history per running service, in `<outdir>/metrics/<prefix>/<service_name>_metrics.json`: `timestamp`, `memory_bytes`, `cpu_percent`, `tasks` and `main_pid`. Samples older than `--metrics-history-hours` (default 24; 0 turns the history off) are dropped. A service that isn't running, or couldn't be checked, gets no sample, so gaps show when there was nothing to measure. At one scan a minute, a day's history is about 150 KB per service.
+Each scan also adds a sample to a rolling history per running service, in `<outdir>/metrics/<prefix>/<service_name>_metrics.jsonl`: `timestamp`, `memory_bytes`, `cpu_percent`, `tasks` and `main_pid`. The histories are [JSON Lines](https://jsonlines.org/): one sample per line, appended to the end of the file each scan. About once an hour, when the oldest sample is more than an hour past `--metrics-history-hours` (default 24; 0 turns the history off), the file is rewritten without the old samples. A service that isn't running, or couldn't be checked, gets no sample, so gaps show when there was nothing to measure. At one scan a minute, a day's history is about 150 KB per service.
 
-With `--host-metrics`, the collector also records the host as a whole in `<outdir>/metrics/<prefix>/host_metrics.json`: total and available memory and swap, the 1, 5 and 15-minute load averages, the number of CPUs, and CPU use across all CPUs (`cpu_percent`, 0-100). Only one collector per host needs to do this.
+With `--host-metrics`, the collector also records the host as a whole in `<outdir>/metrics/<prefix>/host_metrics.jsonl`: total and available memory and swap, the 1, 5 and 15-minute load averages, the number of CPUs, and CPU use across all CPUs (`cpu_percent`, 0-100). Only one collector per host needs to do this.
+
+Histories written by earlier versions, as a JSON list in `*_metrics.json`, are converted to JSON Lines the first time and then removed.
 
 ## Tests
 

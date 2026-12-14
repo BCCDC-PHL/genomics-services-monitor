@@ -312,7 +312,7 @@ class HistoryTest(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        self.path = os.path.join(self.dir.name, 'svc_metrics.json')
+        self.path = os.path.join(self.dir.name, 'svc_metrics.jsonl')
         self.now = gsm.datetime.datetime(2026, 1, 2, 12, 0, 0)
 
     def tearDown(self):
@@ -321,25 +321,73 @@ class HistoryTest(unittest.TestCase):
     def ts(self, hours_ago):
         return (self.now - gsm.datetime.timedelta(hours=hours_ago)).strftime(gsm.TIMESTAMP_FORMAT)
 
-    def test_appends_and_drops_old_samples(self):
+    def write_lines(self, text):
         with open(self.path, 'w') as f:
-            json.dump([{'timestamp': self.ts(25)}, {'timestamp': self.ts(23)}, {'timestamp': 'garbage'}], f)
-        history = gsm.append_history(self.path, {'timestamp': self.ts(0)}, self.now, 24 * 3600)
-        self.assertEqual([self.ts(23), self.ts(0)], [s['timestamp'] for s in history])
+            f.write(text)
+
+    def lines(self):
         with open(self.path) as f:
-            self.assertEqual(history, json.load(f))
+            return f.read().splitlines()
 
-    def test_same_timestamp_replaces_last_sample(self):
+    def test_appends_one_line_per_sample(self):
+        gsm.append_history(self.path, {'timestamp': self.ts(1), 'v': 1}, self.now, 24 * 3600)
+        gsm.append_history(self.path, {'timestamp': self.ts(0), 'v': 2}, self.now, 24 * 3600)
+        self.assertEqual([json.dumps({'timestamp': self.ts(1), 'v': 1}, separators=(',', ':')),
+                          json.dumps({'timestamp': self.ts(0), 'v': 2}, separators=(',', ':'))],
+                         self.lines())
+
+    def test_same_timestamp_isnt_recorded_twice(self):
         gsm.append_history(self.path, {'timestamp': self.ts(0), 'v': 1}, self.now, 3600)
-        history = gsm.append_history(self.path, {'timestamp': self.ts(0), 'v': 2}, self.now, 3600)
-        self.assertEqual([{'timestamp': self.ts(0), 'v': 2}], history)
+        gsm.append_history(self.path, {'timestamp': self.ts(0), 'v': 2}, self.now, 3600)
+        self.assertEqual([{'timestamp': self.ts(0), 'v': 1}], gsm.read_history(self.path))
 
-    def test_unreadable_history_starts_afresh(self):
-        with open(self.path, 'w') as f:
-            f.write('[{"timestamp": ')
+    def test_old_samples_kept_until_an_hour_past_the_window(self):
+        # 24-hour window: a 24.5-hour-old sample stays until it's over 25 hours old.
+        self.write_lines(json.dumps({'timestamp': self.ts(24.5)}) + '\n' + json.dumps({'timestamp': self.ts(23)}) + '\n')
+        gsm.append_history(self.path, {'timestamp': self.ts(0)}, self.now, 24 * 3600)
+        self.assertEqual(3, len(gsm.read_history(self.path)))
+
+    def test_compacts_when_oldest_is_over_an_hour_past_the_window(self):
+        self.write_lines(json.dumps({'timestamp': self.ts(25.5)}) + '\n' + json.dumps({'timestamp': self.ts(24.2)}) + '\n'
+                         + json.dumps({'timestamp': self.ts(23)}) + '\n')
+        gsm.append_history(self.path, {'timestamp': self.ts(0)}, self.now, 24 * 3600)
+        self.assertEqual([self.ts(23), self.ts(0)], [s['timestamp'] for s in gsm.read_history(self.path)])
+        self.assertEqual(['svc_metrics.jsonl'], os.listdir(self.dir.name))
+
+    def test_recovers_from_a_line_cut_short(self):
+        self.write_lines(json.dumps({'timestamp': self.ts(1)}) + '\n{"timestamp": "2026-01-')
+        gsm.append_history(self.path, {'timestamp': self.ts(0)}, self.now, 24 * 3600)
+        self.assertEqual([self.ts(1), self.ts(0)], [s['timestamp'] for s in gsm.read_history(self.path)])
+        self.assertEqual(json.dumps({'timestamp': self.ts(0)}, separators=(',', ':')), self.lines()[-1])
+
+    def test_unreadable_first_line_is_compacted_away(self):
+        self.write_lines('garbage\n' + json.dumps({'timestamp': self.ts(1)}) + '\n')
+        gsm.append_history(self.path, {'timestamp': self.ts(0)}, self.now, 24 * 3600)
+        self.assertEqual(2, len(self.lines()))
+
+    def test_read_last_sample_reads_only_the_end(self):
+        self.write_lines(''.join(json.dumps({'timestamp': self.ts(0), 'i': i}) + '\n' for i in range(2000)))
+        self.assertEqual(1999, gsm.read_last_sample(self.path, chunk_size=200)['i'])
+        self.assertIsNone(gsm.read_last_sample(os.path.join(self.dir.name, 'missing.jsonl')))
+
+    def test_migrates_json_history(self):
+        json_path = os.path.join(self.dir.name, 'svc_metrics.json')
+        with open(json_path, 'w') as f:
+            json.dump([{'timestamp': self.ts(1)}, {'timestamp': self.ts(0)}], f)
         with mock.patch('builtins.print'):
-            history = gsm.append_history(self.path, {'timestamp': self.ts(0)}, self.now, 3600)
-        self.assertEqual(1, len(history))
+            gsm.migrate_json_history(json_path, self.path)
+        self.assertFalse(os.path.exists(json_path))
+        self.assertEqual([self.ts(1), self.ts(0)], [s['timestamp'] for s in gsm.read_history(self.path)])
+        with self.subTest('nothing to do once migrated'):
+            gsm.migrate_json_history(json_path, self.path)
+
+    def test_migration_leaves_an_existing_jsonl_history_alone(self):
+        json_path = os.path.join(self.dir.name, 'svc_metrics.json')
+        with open(json_path, 'w') as f:
+            json.dump([{'timestamp': self.ts(1)}], f)
+        self.write_lines(json.dumps({'timestamp': self.ts(0)}) + '\n')
+        gsm.migrate_json_history(json_path, self.path)
+        self.assertEqual([self.ts(0)], [s['timestamp'] for s in gsm.read_history(self.path)])
 
     def test_service_history_sample(self):
         status = {'timestamp_checked': 't', 'memory_bytes': 5, 'cpu_percent': 1.5, 'tasks': 3,
@@ -364,7 +412,7 @@ class HostMetricsTest(unittest.TestCase):
         with open(os.path.join(self.proc, 'loadavg'), 'w') as f:
             f.write('3.50 2.25 1.00 2/1758 41042\n')
         self.write_stat(user=100, system=50, idle=800, iowait=50)
-        self.path = os.path.join(self.dir.name, 'host_metrics.json')
+        self.path = os.path.join(self.dir.name, 'host_metrics.jsonl')
 
     def tearDown(self):
         self.dir.cleanup()
@@ -384,13 +432,13 @@ class HostMetricsTest(unittest.TestCase):
 
     def test_cpu_percent_from_successive_samples(self):
         t0 = gsm.datetime.datetime(2026, 1, 2, 12, 0, 0)
-        first = gsm.record_host_metrics(self.path, t0, 3600, self.proc)
-        self.assertIsNone(first[-1]['cpu_percent'])
+        gsm.record_host_metrics(self.path, t0, 3600, self.proc)
+        self.assertIsNone(gsm.read_last_sample(self.path)['cpu_percent'])
         # 100 more ticks, 25 of them busy
         self.write_stat(user=120, system=55, idle=870, iowait=55)
-        second = gsm.record_host_metrics(self.path, t0 + gsm.datetime.timedelta(minutes=1), 3600, self.proc)
-        self.assertEqual(2, len(second))
-        self.assertEqual(25.0, second[-1]['cpu_percent'])
+        gsm.record_host_metrics(self.path, t0 + gsm.datetime.timedelta(minutes=1), 3600, self.proc)
+        self.assertEqual(2, len(gsm.read_history(self.path)))
+        self.assertEqual(25.0, gsm.read_last_sample(self.path)['cpu_percent'])
 
     def test_host_cpu_percent_edge_cases(self):
         self.assertIsNone(gsm.host_cpu_percent(None, {'cpu_busy_ticks': 1, 'cpu_total_ticks': 2}))
@@ -450,7 +498,7 @@ class ScanTest(unittest.TestCase):
         self.assertEqual('unknown', statuses['broken']['active_state'])
         self.assertNotIn('check_error', statuses['good'])
 
-        self.assertFalse(os.path.exists(os.path.join(self.outdir, 'metrics', 'analysis', 'host_metrics.json')))
+        self.assertFalse(os.path.exists(os.path.join(self.outdir, 'metrics', 'analysis', 'host_metrics.jsonl')))
 
         with open(os.path.join(self.outdir, 'logs', 'analysis', 'good_log.json')) as f:
             log = json.load(f)
