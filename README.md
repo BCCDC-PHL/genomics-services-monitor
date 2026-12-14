@@ -45,6 +45,12 @@ Each service's status also includes its CPU and memory use:
 
 systemd reports CPU and memory itself on hosts with cgroups v2. On cgroups v1 (e.g. RHEL 8) it can't for user services, so the collector adds them up from `/proc` over every process in the service's cgroup, which includes any subprocesses (e.g. a Nextflow head job). Memory is then the proportional set size (PSS), so memory shared between processes isn't counted twice, and CPU time includes subprocesses that have finished, once their parent has waited for them. Work submitted elsewhere (e.g. to SLURM) isn't counted. The values are empty when a service isn't running.
 
+### History
+
+Each scan also adds a sample to a rolling history per running service, in `<outdir>/metrics/<prefix>/<service_name>_metrics.json`: `timestamp`, `memory_bytes`, `cpu_percent`, `tasks` and `main_pid`. Samples older than `--metrics-history-hours` (default 24; 0 turns the history off) are dropped. A service that isn't running, or couldn't be checked, gets no sample, so gaps show when there was nothing to measure. At one scan a minute, a day's history is about 150 KB per service.
+
+With `--host-metrics`, the collector also records the host as a whole in `<outdir>/metrics/<prefix>/host_metrics.json`: total and available memory and swap, the 1, 5 and 15-minute load averages, the number of CPUs, and CPU use across all CPUs (`cpu_percent`, 0-100). Only one collector per host needs to do this.
+
 ## Tests
 
 ```
