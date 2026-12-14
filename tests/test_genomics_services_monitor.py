@@ -206,6 +206,108 @@ class ServiceStatusTest(unittest.TestCase):
             self.assertEqual('svc', gsm.current_account())
 
 
+def fake_stat(pid, comm, utime, stime, cutime, cstime, threads):
+    """A /proc/<pid>/stat line; fields after the name are numbered from 3."""
+    fields = ['S', '1', '1', '1', '0', '-1', '0', '0', '0', '0', '0',
+              str(utime), str(stime), str(cutime), str(cstime), '20', '0', str(threads)]
+    return f"{pid} ({comm}) " + ' '.join(fields) + ' 0 0\n'
+
+
+class ResourceUsageTest(unittest.TestCase):
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.proc = os.path.join(self.dir.name, 'proc')
+        self.cgroup_root = os.path.join(self.dir.name, 'cgroup')
+        self.control_group = '/user.slice/user-1000.slice/user@1000.service/auto-cpo.service'
+        service_cgroup = self.cgroup_root + self.control_group
+        os.makedirs(os.path.join(service_cgroup, 'sub'))
+        with open(os.path.join(service_cgroup, 'cgroup.procs'), 'w') as f:
+            f.write('100\n101\n999\n')  # 999 has exited
+        with open(os.path.join(service_cgroup, 'sub', 'cgroup.procs'), 'w') as f:
+            f.write('102\n')
+        ticks = gsm.CLOCK_TICKS_PER_SECOND
+        # (pid, name, cpu seconds (utime, stime, cutime, cstime), threads, Pss kB or None, VmRSS kB)
+        processes = [
+            (100, 'python', (1, 1, 2, 0), 1, 4000, 8000),
+            (101, 'java (nextflow) main', (10, 0, 0, 0), 40, 1000000, 1100000),
+            (102, 'bash', (0, 0, 0, 0), 1, None, 3000),  # smaps_rollup not readable
+        ]
+        for pid, comm, cpu, threads, pss, rss in processes:
+            d = os.path.join(self.proc, str(pid))
+            os.makedirs(d)
+            with open(os.path.join(d, 'stat'), 'w') as f:
+                f.write(fake_stat(pid, comm, *(c * ticks for c in cpu), threads))
+            with open(os.path.join(d, 'status'), 'w') as f:
+                f.write(f"Name:\t{comm}\nVmRSS:\t{rss} kB\n")
+            if pss is not None:
+                with open(os.path.join(d, 'smaps_rollup'), 'w') as f:
+                    f.write(f"00-ff ---p 0 00:00 0 [rollup]\nRss: {rss} kB\nPss: {pss} kB\n")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def collect(self, properties):
+        real_open = open
+
+        def fake_open(path, *args, **kwargs):
+            # A smaps_rollup we can't read, as for another user's process.
+            if str(path).endswith('/102/smaps_rollup'):
+                raise PermissionError(13, 'Permission denied')
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch('builtins.open', side_effect=fake_open):
+            return gsm.collect_resource_usage(properties, proc_root=self.proc, cgroup_roots=[self.cgroup_root])
+
+    def test_parse_systemd_uint(self):
+        self.assertEqual(5, gsm.parse_systemd_uint('5'))
+        self.assertIsNone(gsm.parse_systemd_uint('[not set]'))
+        self.assertIsNone(gsm.parse_systemd_uint('18446744073709551615'))
+        self.assertIsNone(gsm.parse_systemd_uint(None))
+
+    def test_from_proc_on_cgroups_v1(self):
+        usage = self.collect({'MemoryCurrent': '[not set]', 'CPUUsageNSec': '[not set]',
+                              'ControlGroup': self.control_group})
+        self.assertEqual('procfs', usage['metrics_source'])
+        self.assertEqual(3, usage['num_processes'])
+        self.assertEqual(42, usage['tasks'])
+        # PSS for 100 and 101, VmRSS for 102 (smaps_rollup unreadable)
+        self.assertEqual((4000 + 1000000 + 3000) * 1024, usage['memory_bytes'])
+        # CPU includes waited-for children (cutime)
+        self.assertEqual(14 * 1_000_000_000, usage['cpu_usage_nsec'])
+        self.assertIsNone(usage['cpu_percent'])
+        self.assertIsNotNone(usage['metrics_sample_time'])
+
+    def test_from_systemd_when_available(self):
+        usage = self.collect({'MemoryCurrent': '2048', 'CPUUsageNSec': '5000', 'TasksCurrent': '7',
+                              'ControlGroup': self.control_group})
+        self.assertEqual({'memory_bytes': 2048, 'cpu_usage_nsec': 5000, 'tasks': 7,
+                          'metrics_source': 'systemd', 'num_processes': None},
+                         {k: usage[k] for k in ['memory_bytes', 'cpu_usage_nsec', 'tasks',
+                                                'metrics_source', 'num_processes']})
+
+    def test_not_running(self):
+        self.assertEqual(gsm.no_resource_usage(), self.collect({'ControlGroup': ''}))
+        self.assertEqual(gsm.no_resource_usage(), self.collect({'ControlGroup': '/no/such.service'}))
+
+    def test_cpu_percent(self):
+        previous = {'cpu_usage_nsec': 10_000_000_000, 'metrics_sample_time': 1000.0,
+                    'main_pid': 100, 'metrics_source': 'procfs'}
+        current = {'cpu_usage_nsec': 40_000_000_000, 'metrics_sample_time': 1060.0,
+                   'main_pid': 100, 'metrics_source': 'procfs'}
+        self.assertEqual(50.0, gsm.cpu_percent(previous, current))
+        self.assertEqual(250.0, gsm.cpu_percent(previous, dict(current, cpu_usage_nsec=160_000_000_000)))
+        with self.subTest('restarted'):
+            self.assertIsNone(gsm.cpu_percent(previous, dict(current, main_pid=200)))
+        with self.subTest('counter went down'):
+            self.assertIsNone(gsm.cpu_percent(previous, dict(current, cpu_usage_nsec=1)))
+        with self.subTest('no previous sample'):
+            self.assertIsNone(gsm.cpu_percent({}, current))
+            self.assertIsNone(gsm.cpu_percent(dict(previous, cpu_usage_nsec=None), current))
+        with self.subTest('source changed'):
+            self.assertIsNone(gsm.cpu_percent(previous, dict(current, metrics_source='systemd')))
+
+
 class ScanTest(unittest.TestCase):
     """scan() with systemctl and the logs stubbed out."""
 

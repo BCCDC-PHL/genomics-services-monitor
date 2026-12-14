@@ -29,6 +29,22 @@ If a service can't be checked (for example, `systemctl` fails), the scan carries
 
 Tracebacks that older services write as plain lines after a log entry are attached to that entry as `exception`, the field newer services' log formatters use.
 
+## Resource usage
+
+Each service's status also includes its CPU and memory use:
+
+| Field | |
+|---|---|
+| `memory_bytes` | Current memory use |
+| `cpu_percent` | CPU use since the previous scan, as a percentage of one core (so it can be over 100) |
+| `cpu_usage_nsec` | CPU time used so far, in nanoseconds |
+| `tasks` | Processes and threads |
+| `num_processes` | Processes (when read from `/proc`) |
+| `main_pid`, `n_restarts` | The service's main process, and how many times systemd has restarted it |
+| `metrics_source` | `systemd` or `procfs` |
+
+systemd reports CPU and memory itself on hosts with cgroups v2. On cgroups v1 (e.g. RHEL 8) it can't for user services, so the collector adds them up from `/proc` over every process in the service's cgroup, which includes any subprocesses (e.g. a Nextflow head job). Memory is then the proportional set size (PSS), so memory shared between processes isn't counted twice, and CPU time includes subprocesses that have finished, once their parent has waited for them. Work submitted elsewhere (e.g. to SLURM) isn't counted. The values are empty when a service isn't running.
+
 ## Tests
 
 ```

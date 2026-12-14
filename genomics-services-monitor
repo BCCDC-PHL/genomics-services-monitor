@@ -114,6 +114,206 @@ def parse_services_list(services_list_path):
     return services
 
 
+# Resource usage
+#
+# CPU and memory use per service. systemd reports these itself when it
+# can (MemoryCurrent, CPUUsageNSec, TasksCurrent), which needs cgroups v2
+# for user services. On cgroups v1 (e.g. RHEL 8) a user's systemd can't
+# account for them, so they're added up from /proc instead, over every
+# process in the service's cgroup in systemd's own (name=systemd)
+# hierarchy, which does track user services and their children.
+
+RESOURCE_USAGE_KEYS = [
+    'memory_bytes',      # current memory use (PSS when read from /proc)
+    'cpu_usage_nsec',    # CPU time used, cumulative, in nanoseconds
+    'cpu_percent',       # CPU use since the previous scan (100 = one core)
+    'tasks',             # processes and threads
+    'num_processes',     # processes (only when read from /proc)
+    'metrics_source',    # 'systemd' or 'procfs'
+    'metrics_sample_time',  # when the sample was taken (Unix time, seconds)
+]
+
+UNSET_UINT64 = 2**64 - 1
+
+CGROUP_ROOTS = [
+    '/sys/fs/cgroup/systemd',  # cgroups v1: systemd's own hierarchy
+    '/sys/fs/cgroup',          # cgroups v2: the unified hierarchy
+]
+
+CLOCK_TICKS_PER_SECOND = os.sysconf('SC_CLK_TCK')
+
+
+def parse_systemd_uint(value):
+    """
+    A counter from `systemctl show`, or None if it isn't available, which
+    systemd shows as '[not set]' or as the largest 64-bit number.
+    """
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    if n < 0 or n >= UNSET_UINT64:
+        return None
+    return n
+
+
+def cgroup_pids(control_group, cgroup_roots=CGROUP_ROOTS):
+    """
+    The ids of every process in a cgroup and the cgroups below it, or None
+    if the cgroup can't be found (e.g. the service isn't running).
+
+    :param control_group: The cgroup path, from `systemctl show -p ControlGroup`
+    :type control_group: str
+    """
+    if not control_group:
+        return None
+    for root in cgroup_roots:
+        cgroup_dir = root + control_group
+        if not os.path.isdir(cgroup_dir):
+            continue
+        pids = set()
+        for dirpath, _dirnames, filenames in os.walk(cgroup_dir):
+            if 'cgroup.procs' not in filenames:
+                continue
+            try:
+                with open(os.path.join(dirpath, 'cgroup.procs')) as f:
+                    pids.update(int(line) for line in f if line.strip())
+            except OSError:
+                continue
+        return pids
+    return None
+
+
+def process_memory_bytes(pid, proc_root='/proc'):
+    """
+    A process's proportional set size (PSS: its own memory, plus its share
+    of memory shared with other processes), falling back to its resident
+    set size if smaps_rollup can't be read.
+    """
+    try:
+        with open(f"{proc_root}/{pid}/smaps_rollup") as f:
+            for line in f:
+                if line.startswith('Pss:'):
+                    return int(line.split()[1]) * 1024
+    except PermissionError:
+        pass
+    with open(f"{proc_root}/{pid}/status") as f:
+        for line in f:
+            if line.startswith('VmRSS:'):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
+def process_usage(pid, proc_root='/proc'):
+    """
+    A process's CPU time in nanoseconds (including children it has waited
+    for, so work done by subprocesses that have finished still counts),
+    memory in bytes, and number of threads.
+
+    Raises FileNotFoundError or ProcessLookupError if the process has exited.
+    """
+    with open(f"{proc_root}/{pid}/stat") as f:
+        stat = f.read()
+    # The command name (field 2) is in parentheses and may contain spaces,
+    # so split what comes after it. fields[0] is field 3 of proc(5).
+    fields = stat[stat.rindex(')') + 2:].split()
+    utime, stime, cutime, cstime = (int(x) for x in fields[11:15])
+    num_threads = int(fields[17])
+    cpu_nsec = (utime + stime + cutime + cstime) * 1_000_000_000 // CLOCK_TICKS_PER_SECOND
+
+    return cpu_nsec, process_memory_bytes(pid, proc_root), num_threads
+
+
+def resource_usage_from_proc(pids, proc_root='/proc'):
+    """
+    Add up the CPU time, memory and threads of `pids`. Processes that exit
+    while they're being read are skipped.
+    """
+    cpu_nsec = 0
+    memory_bytes = 0
+    tasks = 0
+    num_processes = 0
+    for pid in pids:
+        try:
+            pid_cpu, pid_memory, pid_threads = process_usage(pid, proc_root)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        cpu_nsec += pid_cpu
+        memory_bytes += pid_memory
+        tasks += pid_threads
+        num_processes += 1
+
+    return {
+        'memory_bytes': memory_bytes,
+        'cpu_usage_nsec': cpu_nsec,
+        'tasks': tasks,
+        'num_processes': num_processes,
+    }
+
+
+def no_resource_usage():
+    return {k: None for k in RESOURCE_USAGE_KEYS}
+
+
+def collect_resource_usage(systemd_properties, proc_root='/proc', cgroup_roots=CGROUP_ROOTS):
+    """
+    A service's resource usage: from systemd if it reports CPU and memory,
+    otherwise added up from /proc. All None if the service isn't running.
+    cpu_percent is filled in later, by comparing with the previous scan.
+
+    :param systemd_properties: Properties from `systemctl show`
+    :type systemd_properties: dict[str, str]
+    :rtype: dict
+    """
+    usage = no_resource_usage()
+    sample_time = time.time()
+
+    memory_bytes = parse_systemd_uint(systemd_properties.get('MemoryCurrent'))
+    cpu_usage_nsec = parse_systemd_uint(systemd_properties.get('CPUUsageNSec'))
+    if memory_bytes is not None and cpu_usage_nsec is not None:
+        usage.update({
+            'memory_bytes': memory_bytes,
+            'cpu_usage_nsec': cpu_usage_nsec,
+            'tasks': parse_systemd_uint(systemd_properties.get('TasksCurrent')),
+            'metrics_source': 'systemd',
+            'metrics_sample_time': sample_time,
+        })
+        return usage
+
+    pids = cgroup_pids(systemd_properties.get('ControlGroup'), cgroup_roots)
+    if not pids:
+        return usage
+
+    usage.update(resource_usage_from_proc(pids, proc_root))
+    usage['metrics_source'] = 'procfs'
+    usage['metrics_sample_time'] = sample_time
+    return usage
+
+
+def cpu_percent(previous_service_status, current_service_status):
+    """
+    CPU use between two scans, as a percentage of one core (so it can be
+    over 100 on a multi-core machine), rounded to 0.1. None if it can't be
+    worked out: there's no previous sample, the service restarted, or the
+    total went down (e.g. a process exited without its parent waiting for
+    it, which /proc can't account for).
+    """
+    previous = previous_service_status or {}
+    try:
+        cpu_delta = current_service_status['cpu_usage_nsec'] - previous['cpu_usage_nsec']
+        time_delta = current_service_status['metrics_sample_time'] - previous['metrics_sample_time']
+    except (KeyError, TypeError):
+        return None
+    if previous.get('main_pid') != current_service_status.get('main_pid'):
+        return None
+    if previous.get('metrics_source') != current_service_status.get('metrics_source'):
+        return None
+    if time_delta <= 0 or cpu_delta < 0:
+        return None
+
+    return round(100 * cpu_delta / (time_delta * 1_000_000_000), 1)
+
+
 def check_service(service_name):
     """
     Use systemctl to check the status of a service and return the status as a dict.
@@ -121,7 +321,8 @@ def check_service(service_name):
     :param service_name: The name of the service to check
     :type service_name: str
     :return: The status of the service. Keys of the service status are:
-             ['service_name', 'service_id', 'active_state', 'sub_state', 'timestamp_started', 'timestamp_checked', 'account']
+             ['service_name', 'service_id', 'active_state', 'sub_state', 'timestamp_started', 'timestamp_checked',
+              'account', 'main_pid', 'n_restarts'] plus RESOURCE_USAGE_KEYS
     :rtype: dict
     """
     timestamp_checked = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -139,10 +340,12 @@ def check_service(service_name):
         'ExecMainStartTimestamp': 'timestamp_started',
     }
     keys_to_collect = set(collected_keys_lookup.keys())
+    systemd_properties = {}
     for entry in output:
         kv = entry.split("=", 1)
         if len(kv) == 2:
             k, v = kv
+            systemd_properties[k] = v
             if k in keys_to_collect:
                 if k == 'ExecMainStartTimestamp':
                     v = ' '.join(v.split(' ')[1:3])
@@ -150,6 +353,15 @@ def check_service(service_name):
                 service[collected_keys_lookup[k]] = v
 
     service['service_name'] = service['service_id'].removesuffix('.service')
+    main_pid = parse_systemd_uint(systemd_properties.get('MainPID'))
+    service['main_pid'] = main_pid or None
+    service['n_restarts'] = parse_systemd_uint(systemd_properties.get('NRestarts'))
+
+    try:
+        service.update(collect_resource_usage(systemd_properties))
+    except Exception as e:
+        log_event("collect_resource_usage_failed", service_name=service['service_name'], error=f"{type(e).__name__}: {e}")
+        service.update(no_resource_usage())
 
     return service
 
@@ -176,7 +388,9 @@ def update_service_status(previous_service_status, current_service_status):
         'sub_state',
         'timestamp_started',
         'timestamp_checked',
-    ]
+        'main_pid',
+        'n_restarts',
+    ] + RESOURCE_USAGE_KEYS
     for k in keys_to_update:
         if k in current_service_status:
             previous_service_status[k] = current_service_status[k]
@@ -342,6 +556,7 @@ def scan(args, service_status_json_path):
             current_service_status = check_service(service_name)
             for previous_service_status in previous_service_statuses:
                 if current_service_status['service_id'] == previous_service_status.get('service_id'):
+                    current_service_status['cpu_percent'] = cpu_percent(previous_service_status, current_service_status)
                     current_service_status = update_service_status(previous_service_status, current_service_status)
         except Exception as e:
             error = str(e)
