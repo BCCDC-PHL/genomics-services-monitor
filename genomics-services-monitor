@@ -43,7 +43,7 @@ def current_account():
         return getpass.getuser()
 
 
-def write_json_atomic(path, data):
+def write_json_atomic(path, data, indent=2):
     """
     Write `data` to `path` as JSON, replacing the file in one step so that
     a reader (e.g. the web server) never sees it half-written.
@@ -56,6 +56,7 @@ def write_json_atomic(path, data):
     :param path: The file to write
     :type path: str
     :param data: Anything json.dump can serialize
+    :param indent: As for json.dump; None writes compactly
     """
     directory = os.path.dirname(os.path.abspath(path))
     try:
@@ -68,7 +69,10 @@ def write_json_atomic(path, data):
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix='.' + os.path.basename(path) + '.', suffix='.tmp')
     try:
         with os.fdopen(fd, 'w') as f:
-            json.dump(data, f, indent=2)
+            if indent is None:
+                json.dump(data, f, separators=(',', ':'))
+            else:
+                json.dump(data, f, indent=indent)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp_path, mode)
@@ -312,6 +316,149 @@ def cpu_percent(previous_service_status, current_service_status):
         return None
 
     return round(100 * cpu_delta / (time_delta * 1_000_000_000), 1)
+
+
+# Resource usage history
+#
+# Each scan adds a sample to a rolling history per service, and optionally
+# one for the host as a whole, in <outdir>/metrics/<prefix>/. Samples
+# older than --metrics-history-hours are dropped. A service that isn't
+# running, or couldn't be checked, gets no sample, so gaps in the history
+# show when there was nothing to measure.
+
+TIMESTAMP_FORMAT = '%Y-%m-%d %H:%M:%S'
+
+
+def read_history(path):
+    """
+    The samples in a history file, or [] if there's no file yet. A file
+    that can't be read or parsed is logged and started afresh.
+    """
+    try:
+        with open(path) as f:
+            history = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        log_event("metrics_history_unreadable", path=path, error=str(e))
+        return []
+    return history if isinstance(history, list) else []
+
+
+def trim_history(samples, now, max_age_seconds):
+    """
+    The samples taken within `max_age_seconds` of `now`. Samples without a
+    readable timestamp are dropped.
+    """
+    cutoff = now - datetime.timedelta(seconds=max_age_seconds)
+    kept = []
+    for sample in samples:
+        try:
+            sampled_at = datetime.datetime.strptime(sample['timestamp'], TIMESTAMP_FORMAT)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if sampled_at >= cutoff:
+            kept.append(sample)
+    return kept
+
+
+def append_history(path, sample, now, max_age_seconds):
+    """
+    Add `sample` to the history in `path`, dropping samples older than
+    `max_age_seconds`. A sample with the same timestamp as the last one
+    replaces it. Returns the samples written.
+    """
+    history = trim_history(read_history(path), now, max_age_seconds)
+    if history and history[-1].get('timestamp') == sample['timestamp']:
+        history[-1] = sample
+    else:
+        history.append(sample)
+    write_json_atomic(path, history, indent=None)
+    return history
+
+
+def service_history_sample(service_status):
+    """
+    A history sample from a service's status, or None if there's nothing
+    new to record: it isn't running, or this scan's check failed (its
+    status then holds the figures from an earlier check).
+    """
+    if service_status.get('check_error') or service_status.get('metrics_sample_time') is None:
+        return None
+    return {
+        'timestamp': service_status['timestamp_checked'],
+        'memory_bytes': service_status.get('memory_bytes'),
+        'cpu_percent': service_status.get('cpu_percent'),
+        'tasks': service_status.get('tasks'),
+        'main_pid': service_status.get('main_pid'),
+    }
+
+
+def read_host_metrics(proc_root='/proc'):
+    """
+    The host's memory, swap, load averages and cumulative CPU time, from
+    /proc. CPU time is kept as running totals (in clock ticks), so CPU use
+    can be worked out against the previous sample.
+
+    :rtype: dict
+    """
+    meminfo = {}
+    with open(f"{proc_root}/meminfo") as f:
+        for line in f:
+            key, _, rest = line.partition(':')
+            parts = rest.split()
+            if parts:
+                meminfo[key] = int(parts[0]) * 1024  # values are in kB
+
+    with open(f"{proc_root}/loadavg") as f:
+        load_1, load_5, load_15 = (float(x) for x in f.read().split()[:3])
+
+    with open(f"{proc_root}/stat") as f:
+        # cpu  user nice system idle iowait irq softirq steal guest guest_nice
+        # (guest time is already counted in user and nice)
+        ticks = [int(x) for x in f.readline().split()[1:9]]
+    idle_ticks = ticks[3] + ticks[4]
+    total_ticks = sum(ticks)
+
+    return {
+        'memory_total_bytes': meminfo.get('MemTotal'),
+        'memory_available_bytes': meminfo.get('MemAvailable'),
+        'swap_total_bytes': meminfo.get('SwapTotal'),
+        'swap_free_bytes': meminfo.get('SwapFree'),
+        'load_1': load_1,
+        'load_5': load_5,
+        'load_15': load_15,
+        'cpus': os.cpu_count(),
+        'cpu_busy_ticks': total_ticks - idle_ticks,
+        'cpu_total_ticks': total_ticks,
+    }
+
+
+def host_cpu_percent(previous_sample, current_sample):
+    """
+    The host's CPU use between two samples, as a percentage of all its
+    CPUs (0-100), rounded to 0.1. None if there's no usable previous sample.
+    """
+    if not previous_sample:
+        return None
+    try:
+        busy = current_sample['cpu_busy_ticks'] - previous_sample['cpu_busy_ticks']
+        total = current_sample['cpu_total_ticks'] - previous_sample['cpu_total_ticks']
+    except (KeyError, TypeError):
+        return None
+    if total <= 0 or busy < 0:
+        return None
+    return round(100 * busy / total, 1)
+
+
+def record_host_metrics(path, now, max_age_seconds, proc_root='/proc'):
+    """
+    Add a sample of the host's memory, load and CPU use to its history.
+    """
+    sample = {'timestamp': now.strftime(TIMESTAMP_FORMAT), **read_host_metrics(proc_root)}
+    history = trim_history(read_history(path), now, max_age_seconds)
+    sample['cpu_percent'] = host_cpu_percent(history[-1] if history else None, sample)
+    return append_history(path, sample, now, max_age_seconds)
 
 
 def check_service(service_name):
@@ -589,6 +736,37 @@ def scan(args, service_status_json_path):
         os.makedirs(log_dir, exist_ok=True)
         write_json_atomic(os.path.join(log_dir, f"{service_name}_log.json"), log_entries)
 
+    if args.metrics_history_hours > 0:
+        record_history(args, current_service_statuses)
+
+
+def record_history(args, service_statuses):
+    """
+    Add this scan's samples to the resource usage histories: one per
+    running service, and the host's if --host-metrics is set. A failure
+    with one file is logged and doesn't affect the others.
+    """
+    now = datetime.datetime.now()
+    max_age_seconds = args.metrics_history_hours * 3600
+    metrics_dir = os.path.join(args.service_status_outdir, 'metrics', args.service_status_prefix or '')
+    os.makedirs(metrics_dir, exist_ok=True)
+
+    for service_status in service_statuses:
+        sample = service_history_sample(service_status)
+        if sample is None:
+            continue
+        service_name = service_status['service_name']
+        try:
+            append_history(os.path.join(metrics_dir, f"{service_name}_metrics.json"), sample, now, max_age_seconds)
+        except Exception as e:
+            log_event("metrics_history_failed", service_name=service_name, error=f"{type(e).__name__}: {e}")
+
+    if args.host_metrics:
+        try:
+            record_host_metrics(os.path.join(metrics_dir, "host_metrics.json"), now, max_age_seconds)
+        except Exception as e:
+            log_event("host_metrics_failed", error=f"{type(e).__name__}: {e}")
+
 
 def main(args):
     if not os.path.exists(args.service_status_outdir):
@@ -630,5 +808,9 @@ if __name__ == '__main__':
     parser.add_argument('--service-status-outdir')
     parser.add_argument('--service-status-prefix')
     parser.add_argument('--scan-interval-seconds', type=int, default=60)
+    parser.add_argument('--metrics-history-hours', type=float, default=24,
+                        help="How much CPU and memory history to keep per service (0 to keep none). Default: 24")
+    parser.add_argument('--host-metrics', action='store_true',
+                        help="Also record the host's memory, load and CPU use. Only one collector per host needs this.")
     args = parser.parse_args()
     main(args)

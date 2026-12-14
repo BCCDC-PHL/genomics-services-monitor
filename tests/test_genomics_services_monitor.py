@@ -308,6 +308,97 @@ class ResourceUsageTest(unittest.TestCase):
             self.assertIsNone(gsm.cpu_percent(previous, dict(current, metrics_source='systemd')))
 
 
+class HistoryTest(unittest.TestCase):
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, 'svc_metrics.json')
+        self.now = gsm.datetime.datetime(2026, 1, 2, 12, 0, 0)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def ts(self, hours_ago):
+        return (self.now - gsm.datetime.timedelta(hours=hours_ago)).strftime(gsm.TIMESTAMP_FORMAT)
+
+    def test_appends_and_drops_old_samples(self):
+        with open(self.path, 'w') as f:
+            json.dump([{'timestamp': self.ts(25)}, {'timestamp': self.ts(23)}, {'timestamp': 'garbage'}], f)
+        history = gsm.append_history(self.path, {'timestamp': self.ts(0)}, self.now, 24 * 3600)
+        self.assertEqual([self.ts(23), self.ts(0)], [s['timestamp'] for s in history])
+        with open(self.path) as f:
+            self.assertEqual(history, json.load(f))
+
+    def test_same_timestamp_replaces_last_sample(self):
+        gsm.append_history(self.path, {'timestamp': self.ts(0), 'v': 1}, self.now, 3600)
+        history = gsm.append_history(self.path, {'timestamp': self.ts(0), 'v': 2}, self.now, 3600)
+        self.assertEqual([{'timestamp': self.ts(0), 'v': 2}], history)
+
+    def test_unreadable_history_starts_afresh(self):
+        with open(self.path, 'w') as f:
+            f.write('[{"timestamp": ')
+        with mock.patch('builtins.print'):
+            history = gsm.append_history(self.path, {'timestamp': self.ts(0)}, self.now, 3600)
+        self.assertEqual(1, len(history))
+
+    def test_service_history_sample(self):
+        status = {'timestamp_checked': 't', 'memory_bytes': 5, 'cpu_percent': 1.5, 'tasks': 3,
+                  'main_pid': 9, 'metrics_sample_time': 100.0}
+        self.assertEqual({'timestamp': 't', 'memory_bytes': 5, 'cpu_percent': 1.5, 'tasks': 3, 'main_pid': 9},
+                         gsm.service_history_sample(status))
+        with self.subTest('not running'):
+            self.assertIsNone(gsm.service_history_sample(dict(status, metrics_sample_time=None)))
+        with self.subTest('check failed: figures are from an earlier check'):
+            self.assertIsNone(gsm.service_history_sample(dict(status, check_error='boom')))
+
+
+class HostMetricsTest(unittest.TestCase):
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.proc = os.path.join(self.dir.name, 'proc')
+        os.makedirs(self.proc)
+        with open(os.path.join(self.proc, 'meminfo'), 'w') as f:
+            f.write('MemTotal:       65536000 kB\nMemFree:  1000 kB\nMemAvailable:   32768000 kB\n'
+                    'SwapTotal:       8192000 kB\nSwapFree:        8000000 kB\nHugePages_Total:       0\n')
+        with open(os.path.join(self.proc, 'loadavg'), 'w') as f:
+            f.write('3.50 2.25 1.00 2/1758 41042\n')
+        self.write_stat(user=100, system=50, idle=800, iowait=50)
+        self.path = os.path.join(self.dir.name, 'host_metrics.json')
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def write_stat(self, user, system, idle, iowait):
+        with open(os.path.join(self.proc, 'stat'), 'w') as f:
+            f.write(f"cpu  {user} 0 {system} {idle} {iowait} 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n")
+
+    def test_read_host_metrics(self):
+        m = gsm.read_host_metrics(self.proc)
+        self.assertEqual(65536000 * 1024, m['memory_total_bytes'])
+        self.assertEqual(32768000 * 1024, m['memory_available_bytes'])
+        self.assertEqual(8000000 * 1024, m['swap_free_bytes'])
+        self.assertEqual((3.5, 2.25, 1.0), (m['load_1'], m['load_5'], m['load_15']))
+        self.assertEqual(150, m['cpu_busy_ticks'])
+        self.assertEqual(1000, m['cpu_total_ticks'])
+
+    def test_cpu_percent_from_successive_samples(self):
+        t0 = gsm.datetime.datetime(2026, 1, 2, 12, 0, 0)
+        first = gsm.record_host_metrics(self.path, t0, 3600, self.proc)
+        self.assertIsNone(first[-1]['cpu_percent'])
+        # 100 more ticks, 25 of them busy
+        self.write_stat(user=120, system=55, idle=870, iowait=55)
+        second = gsm.record_host_metrics(self.path, t0 + gsm.datetime.timedelta(minutes=1), 3600, self.proc)
+        self.assertEqual(2, len(second))
+        self.assertEqual(25.0, second[-1]['cpu_percent'])
+
+    def test_host_cpu_percent_edge_cases(self):
+        self.assertIsNone(gsm.host_cpu_percent(None, {'cpu_busy_ticks': 1, 'cpu_total_ticks': 2}))
+        self.assertIsNone(gsm.host_cpu_percent({'cpu_busy_ticks': 1, 'cpu_total_ticks': 2},
+                                               {'cpu_busy_ticks': 1, 'cpu_total_ticks': 2}))
+        self.assertIsNone(gsm.host_cpu_percent({}, {'cpu_busy_ticks': 1, 'cpu_total_ticks': 2}))
+
+
 class ScanTest(unittest.TestCase):
     """scan() with systemctl and the logs stubbed out."""
 
@@ -332,7 +423,9 @@ class ScanTest(unittest.TestCase):
         self.args = mock.Mock(services_list=self.services_list,
                               service_status_outdir=self.outdir,
                               service_status_prefix='analysis',
-                              scan_interval_seconds=60)
+                              scan_interval_seconds=60,
+                              metrics_history_hours=24,
+                              host_metrics=False)
 
     def tearDown(self):
         self.dir.cleanup()
@@ -356,6 +449,8 @@ class ScanTest(unittest.TestCase):
         self.assertEqual('Failed to connect to bus', statuses['broken']['check_error'])
         self.assertEqual('unknown', statuses['broken']['active_state'])
         self.assertNotIn('check_error', statuses['good'])
+
+        self.assertFalse(os.path.exists(os.path.join(self.outdir, 'metrics', 'analysis', 'host_metrics.json')))
 
         with open(os.path.join(self.outdir, 'logs', 'analysis', 'good_log.json')) as f:
             log = json.load(f)
